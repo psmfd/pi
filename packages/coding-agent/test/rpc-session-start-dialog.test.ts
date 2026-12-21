@@ -109,3 +109,92 @@ describe.skipIf(!existsSync(cliPath))("session_start dialog over RPC (psmfd-patc
 		expect(result.code).toBe(0);
 	}, 60_000);
 });
+
+// FingerTrap #201 / #268: the RPC command rebound a session already bound by the runtime.
+test("RPC binds extensions once per replacement and never on cancellation", async () => {
+	const home = mkdtempSync(join(tmpdir(), "pi-rpc-rebind-"));
+	tempDirs.push(home);
+	const extension = join(home, "probe.mjs");
+	writeFileSync(
+		extension,
+		`
+		export default function probe(pi) {
+			let cancel = true;
+			pi.on("session_before_switch", (event) => {
+				if (event.reason === "new" && cancel) {
+					cancel = false;
+					return { cancel: true };
+				}
+			});
+			pi.on("session_start", (event, ctx) => ctx.ui.notify("start:" + event.reason));
+		}
+	`,
+	);
+	const proc = spawn(
+		process.execPath,
+		[
+			"--import",
+			new URL("../src/experimental/source-resolver.ts", import.meta.url).href,
+			fileURLToPath(new URL("../src/cli.ts", import.meta.url)),
+			"--mode",
+			"rpc",
+			"--offline",
+			"--no-extensions",
+			"--extension",
+			extension,
+		],
+		{
+			cwd: home,
+			env: { HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: join(home, "agent"), PI_OFFLINE: "1" },
+			stdio: ["pipe", "pipe", "pipe"],
+		},
+	);
+	child = proc;
+	const lines = readline.createInterface({ input: proc.stdout });
+	const sessionPath = join(home, "saved.jsonl");
+	const timestamp = new Date(0).toISOString();
+	const entries = [
+		{ type: "session", version: 3, id: "saved", cwd: home, timestamp },
+		{
+			type: "message",
+			id: "user1",
+			parentId: null,
+			timestamp,
+			message: { role: "user", content: "hello", timestamp: 0 },
+		},
+	];
+	writeFileSync(sessionPath, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+	const commands = [
+		{ type: "new_session" },
+		{ type: "new_session" },
+		{ type: "switch_session", sessionPath },
+		{ type: "clone" },
+		{ type: "fork", entryId: "user1" },
+	];
+	const starts: string[] = [];
+	const expected = ["start:startup", "start:new", "start:resume", "start:fork", "start:fork"];
+	let stderr = "";
+	proc.stderr.on("data", (chunk) => {
+		stderr += chunk.toString();
+	});
+	const exit = new Promise<number | null>((resolve) => proc.once("exit", resolve));
+	let index = 0;
+	for await (const line of lines) {
+		const frame = JSON.parse(line);
+		if (frame.type === "extension_ui_request" && frame.method === "notify") starts.push(frame.message);
+		if (frame.type === "response") {
+			expect(frame.id).toBe(String(index));
+			expect(frame.success, frame.error).toBe(true);
+			expect(frame.data.cancelled).toBe(index === 0);
+			expect(starts).toEqual(expected.slice(0, index + 1));
+			index++;
+		} else if (frame.type !== "hello") {
+			continue;
+		}
+		if (index === commands.length) proc.stdin.end();
+		else proc.stdin.write(`${JSON.stringify({ id: String(index), ...commands[index] })}\n`);
+	}
+	expect(await exit, stderr).toBe(0);
+	expect(index).toBe(commands.length);
+	expect(starts).toEqual(expected);
+});
