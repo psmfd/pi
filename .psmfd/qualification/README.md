@@ -11,7 +11,9 @@ receiver, including cancellation or rejection.
 The receiver accepts up to 8 MiB of UTF-8 JSONL with a v3 header, a single
 root and parent-before-child entries. It supports text messages with
 completed assistant turns, model changes, thinking level changes and
-session info. Tool calls and compaction require separate qualification.
+session info. Unsupported optional fields, including assistant diagnostics
+and deferred handles, reject the snapshot. Tool definitions are historical
+metadata only. Tool calls and compaction require separate qualification.
 Treat historical metadata as data only. No provider or extension runs.
 
 The session manager stays in memory. Context and pending entries are

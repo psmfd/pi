@@ -36,6 +36,58 @@ function describeBytes(bytes: Buffer) {
 }
 
 describe("managed history receiver", () => {
+	it("preserves supported metadata and rejects malformed optional fields", () => {
+		const tool = { name: "read", description: "Read", parameters: { type: "object" } };
+		const system = {
+			...first.message,
+			role: "system",
+			toolsAdded: [tool],
+			toolsRemoved: [{ name: "old" }],
+			sections: { intro: null },
+		};
+		const usage = {
+			input: 1,
+			output: 1,
+			cacheRead: 0,
+			cacheWrite: 0,
+			reasoning: 1,
+			cacheWrite1h: 0,
+			totalTokens: 2,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		const block = { type: "text", text: "ok", textSignature: "signature" };
+		const assistant = {
+			role: "assistant",
+			timestamp: 2,
+			content: [block],
+			provider: "fixture",
+			model: "alpha",
+			api: "fixture-stream",
+			stopReason: "stop",
+			responseId: "id",
+			durationMs: 5,
+			usage,
+		};
+		function restoreMessage(message: unknown) {
+			const bytes = frame(header, { ...first, message });
+			return createManagedHistoryReceiver(selection)(describeBytes(bytes), bytes).context().messages[0];
+		}
+		for (const message of [system, assistant]) expect(restoreMessage(message)).toEqual(message);
+		for (const message of [
+			{ ...system, toolsAdded: 1 },
+			{ ...system, toolsAdded: [{ ...tool, parameters: null }] },
+			{ ...system, toolsRemoved: [{}] },
+			{ ...system, sections: { intro: false } },
+			{ ...assistant, responseId: 1 },
+			{ ...assistant, errorMessage: false },
+			{ ...assistant, content: [{ ...block, textSignature: 1 }] },
+			{ ...assistant, usage: { ...usage, reasoning: "1" } },
+			{ ...assistant, usage: { ...usage, cacheWrite1h: -1 } },
+			{ ...assistant, deferred: {} },
+		])
+			expect(() => restoreMessage(message)).toThrow("Managed history unavailable");
+	});
+
 	it("continues an actual Pi session without reopening or rewriting the source", () => {
 		const dir = mkdtempSync(join(tmpdir(), "pi-history-"));
 		try {

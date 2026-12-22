@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
-import { Type } from "typebox";
+import { type TProperties, Type } from "typebox";
 import { Compile } from "typebox/compile";
+import { ModelThinkingLevelSchema } from "../../packages/ai/src/providers/model-schema.ts";
 import {
 	assertValidSessionId,
 	type FileEntry,
@@ -27,7 +28,28 @@ const text = Type.String({ minLength: 1 });
 const tokens = Type.Integer({ minimum: 0 });
 const counts = { input: tokens, output: tokens, cacheRead: tokens, cacheWrite: tokens };
 const cost = Type.Number({ minimum: 0 });
-const blocks = Type.Array(Type.Object({ type: Type.Literal("text"), text: Type.String() }));
+function closed<P extends TProperties>(properties: P) {
+	return Type.Object(properties, { additionalProperties: false });
+}
+
+const optionalString = Type.Optional(Type.String());
+const blocks = Type.Array(closed({ type: Type.Literal("text"), text: Type.String(), textSignature: optionalString }));
+// Historical schemas remain inert data. They never register tools.
+const tool = closed({
+	name: text,
+	description: Type.String(),
+	parameters: Type.Record(Type.String(), Type.Unknown()),
+	constrainedSampling: Type.Optional(
+		Type.Union([
+			Type.Literal(false),
+			closed({ type: Type.Literal("json_schema"), strict: Type.Enum(["prefer", "require"]) }),
+			closed({
+				type: Type.Literal("grammar"),
+				variants: closed({ openai_lark: optionalString, openai_regex: optionalString }),
+			}),
+		]),
+	),
+});
 const content = Type.Union([Type.String(), blocks]);
 const timestamp = Type.Number({ minimum: 0 });
 const base = { id: text, parentId: Type.Union([Type.Null(), text]), timestamp: text };
@@ -48,16 +70,23 @@ const header = Compile(
 // unsupported entries or partially reconstruct a tool call or compaction.
 const entry = Compile(
 	Type.Union([
-		Type.Object({ ...base, type: Type.Literal("model_change"), provider: text, modelId: text }),
-		Type.Object({ ...base, type: Type.Literal("thinking_level_change"), thinkingLevel: text }),
-		Type.Object({ ...base, type: Type.Literal("session_info"), name: Type.Optional(Type.String()) }),
-		Type.Object({
+		closed({ ...base, type: Type.Literal("model_change"), provider: text, modelId: text }),
+		closed({ ...base, type: Type.Literal("thinking_level_change"), thinkingLevel: text }),
+		closed({ ...base, type: Type.Literal("session_info"), name: Type.Optional(Type.String()) }),
+		closed({
 			...base,
 			type: Type.Literal("message"),
 			message: Type.Union([
-				Type.Object({ role: Type.Literal("system"), content, timestamp }),
-				Type.Object({ role: Type.Literal("user"), content, timestamp }),
-				Type.Object({
+				closed({
+					role: Type.Literal("system"),
+					content,
+					timestamp,
+					sections: Type.Optional(Type.Record(Type.String(), Type.Union([Type.String(), Type.Null()]))),
+					toolsAdded: Type.Optional(Type.Array(tool)),
+					toolsRemoved: Type.Optional(Type.Array(closed({ name: text }))),
+				}),
+				closed({ role: Type.Literal("user"), content, timestamp }),
+				closed({
 					role: Type.Literal("assistant"),
 					content: blocks,
 					timestamp,
@@ -65,10 +94,20 @@ const entry = Compile(
 					model: text,
 					api: text,
 					stopReason: Type.Literal("stop"),
-					usage: Type.Object({
+					responseId: optionalString,
+					responseModel: optionalString,
+					errorMessage: optionalString,
+					rawStopReason: optionalString,
+					providerThinkingLevel: optionalString,
+					thinkingLevel: Type.Optional(ModelThinkingLevelSchema),
+					durationMs: Type.Optional(Type.Number({ minimum: 0 })),
+					endTurn: Type.Optional(Type.Boolean()),
+					usage: closed({
 						...counts,
+						reasoning: Type.Optional(tokens),
+						cacheWrite1h: Type.Optional(tokens),
 						totalTokens: tokens,
-						cost: Type.Object({ input: cost, output: cost, cacheRead: cost, cacheWrite: cost, total: cost }),
+						cost: closed({ input: cost, output: cost, cacheRead: cost, cacheWrite: cost, total: cost }),
 					}),
 				}),
 			]),
