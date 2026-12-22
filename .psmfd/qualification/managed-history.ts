@@ -1,8 +1,12 @@
 import { createHash } from "node:crypto";
-import { isAbsolute } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { type TProperties, Type } from "typebox";
 import { Compile } from "typebox/compile";
 import { ModelThinkingLevelSchema } from "../../packages/ai/src/providers/model-schema.ts";
+import {
+	createAgentSessionFromServices,
+	createAgentSessionServices,
+} from "../../packages/coding-agent/src/core/agent-session-services.ts";
 import {
 	assertValidSessionId,
 	type FileEntry,
@@ -204,6 +208,67 @@ export function createManagedHistoryReceiver(selection: Selection) {
 			return Object.freeze({
 				receipt,
 				context: () => structuredClone(manager.buildSessionContext()),
+				// The qualification host selects an isolated agent directory independently
+				// of the transcript. Never expose the mutable session or its services.
+				async inspectSession(applicationRoot: string) {
+					try {
+						signal?.throwIfAborted();
+						if (
+							!isAbsolute(applicationRoot) ||
+							!/^[a-z][a-z0-9-]{0,47}$/u.test(profileId) ||
+							/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/u.test(profileId) ||
+							manager.getEntryCount() !== originalCount
+						)
+							reject();
+						const agentDir = join(applicationRoot, "profiles", profileId, "agent");
+						const header = manager.getHeader();
+						if (!header) reject();
+						// Session startup can append missing thinking-level metadata.
+						// Keep that mutation out of the verified branch and its proposals.
+						const copy = SessionManager.inMemory(
+							workspace,
+							undefined,
+							structuredClone([header, ...manager.getEntries()]),
+						);
+						const services = await createAgentSessionServices({
+							cwd: workspace,
+							agentDir,
+							startupPolicy: {
+								kind: "managed-v1",
+								cwd: workspace,
+								agentDir,
+								sessionDir: join(agentDir, "sessions"),
+								systemPrompt: "Offline history qualification",
+								extensionPaths: [],
+							},
+							modelRuntimeSignal: signal,
+						});
+						signal?.throwIfAborted();
+						const { session } = await createAgentSessionFromServices({
+							services,
+							sessionManager: copy,
+							noTools: "all",
+						});
+						try {
+							signal?.throwIfAborted();
+							if (
+								manager.getEntryCount() !== originalCount ||
+								session.sessionId !== sessionId ||
+								session.sessionManager !== copy ||
+								copy.getCwd() !== workspace ||
+								copy.isPersisted() ||
+								copy.getSessionFile() !== undefined ||
+								session.getActiveToolNames().length !== 0
+							)
+								reject();
+							return structuredClone(session.messages);
+						} finally {
+							session.dispose();
+						}
+					} catch {
+						return reject();
+					}
+				},
 				appendUserText(content: string) {
 					return manager.appendMessage({ role: "user", content, timestamp: Date.now() });
 				},

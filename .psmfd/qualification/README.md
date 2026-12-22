@@ -29,5 +29,21 @@ hidden overlay.
 
 ```sh
 node_modules/.bin/tsc -p .psmfd/qualification/tsconfig.json
-node node_modules/vitest/dist/cli.js --config packages/coding-agent/vitest.config.ts --run .psmfd/test/managed-history.test.ts
+node node_modules/vitest/dist/cli.js --config packages/coding-agent/vitest.config.ts --run .psmfd/test/managed-history.test.ts .psmfd/test/managed-session.test.ts
 ```
+
+## Offline managed session inspection
+
+Only use synthetic fixtures in a keyless test process with an isolated
+home. The trusted host validates the profile, runtime, workspace and
+application root independently of the transcript. Call
+`inspectSession(applicationRoot)` on the verified receiver result before
+appending a proposal. It derives the agent directory from the selected
+profile, starts a managed-v1 AgentSession without extensions or tools,
+copies the restored messages and disposes the session before returning.
+No prompt is submitted. If a proposal arrives during startup, discard
+the inspection. The proposed entry remains available to the host.
+
+Session startup can add missing thinking metadata. A private in-memory
+copy keeps those changes out of the original branch and its proposals.
+This probe grants no authority to persist entries or resume a live pane.

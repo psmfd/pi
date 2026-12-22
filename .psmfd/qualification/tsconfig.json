@@ -1,4 +1,4 @@
 {
 	"extends": "../../tsconfig.json",
-	"include": ["managed-history.ts", "../test/managed-history.test.ts"]
+	"include": ["managed-history.ts", "../test/managed-history.test.ts", "../test/managed-session.test.ts", "../../packages/coding-agent/src/utils/highlight-js.d.ts"]
 }
