@@ -47,3 +47,18 @@ the inspection. The proposed entry remains available to the host.
 Session startup can add missing thinking metadata. A private in-memory
 copy keeps those changes out of the original branch and its proposals.
 This probe grants no authority to persist entries or resume a live pane.
+
+## Persistent read-only qualification
+
+For repeated reads, call `await history.openReadOnlySession(applicationRoot)`
+under the same isolation requirements. Keep the returned reader private to
+one verified launch. Its `dispatch` accepts only Pi's `get_messages` command
+with a nonempty string ID (up to 128 characters) and no additional fields.
+Each response contains a detached copy from the same AgentSession.
+There is no general command loop, prompt, tool dispatch or persistence.
+
+Allow one reader at a time per receiver result. Use `reader.dispose()` in
+a finally block on EOF, error or shutdown. Aborting the receiver signal or
+appending a proposal revokes the reader. The host owns transport framing,
+deadlines and child termination. Revalidate the source and listing before
+using a response. A live reader cannot observe host-side changes by itself.

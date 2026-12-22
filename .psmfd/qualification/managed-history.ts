@@ -12,6 +12,7 @@ import {
 	type FileEntry,
 	SessionManager,
 } from "../../packages/coding-agent/src/core/session-manager.ts";
+import type { RpcResponse } from "../../packages/coding-agent/src/modes/rpc/rpc-types.ts";
 
 interface Selection {
 	readonly profileId: string;
@@ -35,6 +36,11 @@ const cost = Type.Number({ minimum: 0 });
 function closed<P extends TProperties>(properties: P) {
 	return Type.Object(properties, { additionalProperties: false });
 }
+
+const readCommand = Compile(
+	closed({ type: Type.Literal("get_messages"), id: Type.String({ minLength: 1, maxLength: 128 }) }),
+);
+type ReadResponse = Extract<RpcResponse, { command: "get_messages"; success: true }>;
 
 const optionalString = Type.Optional(Type.String());
 const blocks = Type.Array(closed({ type: Type.Literal("text"), text: Type.String(), textSignature: optionalString }));
@@ -203,73 +209,111 @@ export function createManagedHistoryReceiver(selection: Selection) {
 			const receipt = Object.freeze({ profileId, runtimeId, workspace, sessionId, length, digest });
 			const manager = restore(receipt, payload);
 			const originalCount = manager.getEntryCount();
-			// Keep the mutable manager private. New entries belong to a proposal
-			// against this exact base. Only the host can authorize persistence.
+			let busy = false;
+			let closeActive: (() => void) | undefined;
+			async function openReadOnlySession(applicationRoot: string) {
+				if (busy) reject();
+				busy = true;
+				try {
+					signal?.throwIfAborted();
+					if (
+						!isAbsolute(applicationRoot) ||
+						!/^[a-z][a-z0-9-]{0,47}$/u.test(profileId) ||
+						/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/u.test(profileId) ||
+						manager.getEntryCount() !== originalCount
+					)
+						reject();
+					const agentDir = join(applicationRoot, "profiles", profileId, "agent");
+					const header = manager.getHeader();
+					if (!header) reject();
+					// Session startup can append missing thinking-level metadata.
+					// Keep that mutation out of the verified branch and its proposals.
+					const copy = SessionManager.inMemory(
+						workspace,
+						undefined,
+						structuredClone([header, ...manager.getEntries()]),
+					);
+					const services = await createAgentSessionServices({
+						cwd: workspace,
+						agentDir,
+						startupPolicy: {
+							kind: "managed-v1",
+							cwd: workspace,
+							agentDir,
+							sessionDir: join(agentDir, "sessions"),
+							systemPrompt: "Offline history qualification",
+							extensionPaths: [],
+						},
+						modelRuntimeSignal: signal,
+					});
+					signal?.throwIfAborted();
+					const { session } = await createAgentSessionFromServices({
+						services,
+						sessionManager: copy,
+						noTools: "all",
+					});
+					let closed = false;
+					function dispose() {
+						if (closed) return;
+						closed = true;
+						closeActive = undefined;
+						signal?.removeEventListener("abort", dispose);
+						busy = false;
+						session.dispose();
+					}
+					closeActive = dispose;
+					signal?.addEventListener("abort", dispose, { once: true });
+					function checkCurrent() {
+						if (
+							closed ||
+							signal?.aborted ||
+							manager.getEntryCount() !== originalCount ||
+							session.sessionId !== sessionId ||
+							session.sessionManager !== copy ||
+							copy.getCwd() !== workspace ||
+							copy.isPersisted() ||
+							copy.getSessionFile() !== undefined ||
+							session.getActiveToolNames().length !== 0
+						)
+							reject();
+					}
+					checkCurrent();
+					// The private transport supports one correlated, read-only Pi command.
+					// No caller receives the session, services or a general command router.
+					return Object.freeze({
+						dispose,
+						dispatch(command: unknown): ReadResponse {
+							checkCurrent();
+							if (!readCommand.Check(command)) reject();
+							return {
+								id: command.id,
+								type: "response",
+								command: "get_messages",
+								success: true,
+								data: { messages: structuredClone(session.messages) },
+							};
+						},
+					});
+				} catch {
+					closeActive?.();
+					busy = false;
+					return reject();
+				}
+			}
 			return Object.freeze({
 				receipt,
 				context: () => structuredClone(manager.buildSessionContext()),
-				// The qualification host selects an isolated agent directory independently
-				// of the transcript. Never expose the mutable session or its services.
+				openReadOnlySession,
 				async inspectSession(applicationRoot: string) {
+					const reader = await openReadOnlySession(applicationRoot);
 					try {
-						signal?.throwIfAborted();
-						if (
-							!isAbsolute(applicationRoot) ||
-							!/^[a-z][a-z0-9-]{0,47}$/u.test(profileId) ||
-							/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/u.test(profileId) ||
-							manager.getEntryCount() !== originalCount
-						)
-							reject();
-						const agentDir = join(applicationRoot, "profiles", profileId, "agent");
-						const header = manager.getHeader();
-						if (!header) reject();
-						// Session startup can append missing thinking-level metadata.
-						// Keep that mutation out of the verified branch and its proposals.
-						const copy = SessionManager.inMemory(
-							workspace,
-							undefined,
-							structuredClone([header, ...manager.getEntries()]),
-						);
-						const services = await createAgentSessionServices({
-							cwd: workspace,
-							agentDir,
-							startupPolicy: {
-								kind: "managed-v1",
-								cwd: workspace,
-								agentDir,
-								sessionDir: join(agentDir, "sessions"),
-								systemPrompt: "Offline history qualification",
-								extensionPaths: [],
-							},
-							modelRuntimeSignal: signal,
-						});
-						signal?.throwIfAborted();
-						const { session } = await createAgentSessionFromServices({
-							services,
-							sessionManager: copy,
-							noTools: "all",
-						});
-						try {
-							signal?.throwIfAborted();
-							if (
-								manager.getEntryCount() !== originalCount ||
-								session.sessionId !== sessionId ||
-								session.sessionManager !== copy ||
-								copy.getCwd() !== workspace ||
-								copy.isPersisted() ||
-								copy.getSessionFile() !== undefined ||
-								session.getActiveToolNames().length !== 0
-							)
-								reject();
-							return structuredClone(session.messages);
-						} finally {
-							session.dispose();
-						}
-					} catch {
-						return reject();
+						return reader.dispatch({ id: "inspect", type: "get_messages" }).data.messages;
+					} finally {
+						reader.dispose();
 					}
 				},
 				appendUserText(content: string) {
+					closeActive?.();
 					return manager.appendMessage({ role: "user", content, timestamp: Date.now() });
 				},
 				pendingEntries: () => structuredClone(manager.getEntries().slice(originalCount)),
