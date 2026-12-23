@@ -87,3 +87,69 @@ describe("offline managed session binding", () => {
 		expect(auth).not.toHaveBeenCalled();
 	});
 });
+
+// FingerTrap #201. A private pipe lives only as long as its selected history.
+describe("persistent read-only RPC", () => {
+	it("uses one session for repeated reads, limits commands and invalidates a closed handle", async () => {
+		const { root, workspace } = fixture();
+		const history = receive(workspace, "alpha");
+		const dispose = vi.spyOn(AgentSession.prototype, "dispose");
+		const getter = vi.spyOn(AgentSession.prototype, "messages", "get");
+		const opening = history.openReadOnlySession(root);
+		await expect(history.openReadOnlySession(root)).rejects.toThrow();
+		const reader = await opening;
+		const command = { type: "get_messages", id: "first" };
+		try {
+			const first = reader.dispatch(command);
+			expect(first).toEqual({
+				type: "response",
+				command: "get_messages",
+				id: "first",
+				success: true,
+				data: { messages: history.context().messages },
+			});
+			const session = getter.mock.contexts.at(-1);
+			expect(session).toBeInstanceOf(AgentSession);
+			first.data.messages.length = 0;
+			for (const invalid of [
+				null,
+				{},
+				{ type: "prompt", id: "x" },
+				{ ...command, sessionId: "other" },
+				{ ...command, id: "" },
+				{ ...command, id: "a".repeat(129) },
+			]) {
+				expect(() => reader.dispatch(invalid)).toThrow("Managed history unavailable");
+			}
+			const second = reader.dispatch({ ...command, id: "second" });
+			expect(second.id).toBe("second");
+			expect(second.data.messages).toEqual(history.context().messages);
+			expect(getter.mock.contexts.at(-1)).toBe(session);
+			expect(dispose).not.toHaveBeenCalled();
+		} finally {
+			reader.dispose();
+		}
+		reader.dispose();
+		expect(dispose).toHaveBeenCalledTimes(1);
+		expect(() => reader.dispatch(command)).toThrow();
+	});
+
+	it.each(["abort", "proposal"])("revokes an open reader on %s without affecting its sibling", async (cause) => {
+		const { root, workspace } = fixture();
+		const controller = new AbortController();
+		const alpha = receive(workspace, "alpha", controller.signal);
+		const beta = receive(workspace, "beta");
+		const first = await alpha.openReadOnlySession(root);
+		const second = await beta.openReadOnlySession(root);
+		const command = { type: "get_messages", id: "read" };
+		try {
+			if (cause === "abort") controller.abort();
+			else alpha.appendUserText("new");
+			expect(() => first.dispatch(command)).toThrow();
+			expect(second.dispatch(command).data.messages).toEqual(beta.context().messages);
+		} finally {
+			first.dispose();
+			second.dispose();
+		}
+	});
+});
