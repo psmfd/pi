@@ -23,13 +23,23 @@ function fixture() {
 	return { root, workspace };
 }
 
-function receive(workspace: string, profileId: string, signal?: AbortSignal) {
+function receive(workspace: string, profileId: string, signal?: AbortSignal, withModel = false) {
 	const selection = { workspace, profileId, runtimeId: "pi-1", sessionId: "same-id" };
 	const timestamp = new Date(0).toISOString();
 	const header = { type: "session", version: 3, id: selection.sessionId, cwd: workspace, timestamp };
 	const message = { role: "user", content: profileId + " café", timestamp: 1 };
-	const entry = { type: "message", id: "one", parentId: null, timestamp, message };
-	const payload = Buffer.from([header, entry].map((row) => JSON.stringify(row)).join("\n"));
+	const model = {
+		type: "model_change",
+		id: "model",
+		parentId: null,
+		timestamp,
+		provider: "openai",
+		modelId: "unavailable",
+	};
+	const entry = { type: "message", id: "one", parentId: withModel ? model.id : null, timestamp, message };
+	const payload = Buffer.from(
+		[header, ...(withModel ? [model] : []), entry].map((row) => JSON.stringify(row)).join("\n"),
+	);
 	const digest = createHash("sha256").update(payload).digest("hex").toUpperCase();
 	return createManagedHistoryReceiver(selection)({ ...selection, digest, length: payload.length }, payload, signal);
 }
@@ -151,5 +161,92 @@ describe("persistent read-only RPC", () => {
 			first.dispose();
 			second.dispose();
 		}
+	});
+});
+
+// FingerTrap #201. Exercise AgentSession.prompt on a copy of verified history.
+describe("offline writable turn", () => {
+	it("keeps simultaneous same-ID turns separate and drops all unpublished changes on reopen", async () => {
+		const { root, workspace } = fixture();
+		const dispose = vi.spyOn(AgentSession.prototype, "dispose");
+		const prompt = vi.spyOn(AgentSession.prototype, "prompt");
+		const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("No network"));
+		const results = await Promise.allSettled(
+			["alpha", "beta"].map(async (id) => {
+				const history = receive(workspace, id, undefined, true);
+				const original = history.context().messages;
+				const turn = await history.runOfflineTurn(root);
+				expect(turn[0]).toEqual(original[0]);
+				expect(turn.slice(-2)).toMatchObject([
+					{ role: "user", content: [{ type: "text", text: "Offline turn" }] },
+					{
+						role: "assistant",
+						provider: "faux",
+						stopReason: "stop",
+						content: [{ type: "text", text: "Offline reply" }],
+					},
+				]);
+				expect(history.pendingEntries()).toEqual([]);
+				expect(history.context().messages).toEqual(original);
+				await expect(history.runOfflineTurn(root)).rejects.toThrow("Managed history unavailable");
+				expect(await history.inspectSession(root)).toEqual(original);
+			}),
+		);
+		for (const result of results) {
+			if (result.status === "rejected") throw result.reason;
+		}
+		expect(prompt).toHaveBeenCalledTimes(2);
+		expect(dispose).toHaveBeenCalledTimes(4);
+		expect(fetch).not.toHaveBeenCalled();
+		expect(readdirSync(root, { recursive: true })).toEqual(["workspace"]);
+	});
+
+	it("never upgrades a reader or starts a turn on a stale selection", async () => {
+		const { workspace, root } = fixture();
+		const history = receive(workspace, "alpha");
+		const prompt = vi.spyOn(AgentSession.prototype, "prompt");
+		const reader = await history.openReadOnlySession(root);
+		try {
+			await expect(history.runOfflineTurn(root)).rejects.toThrow();
+			expect(() => reader.dispatch({ type: "prompt", id: "x" })).toThrow();
+			expect(reader.dispatch({ type: "get_messages", id: "x" }).data.messages).toEqual(history.context().messages);
+		} finally {
+			reader.dispose();
+		}
+		const pending = history.runOfflineTurn(root);
+		await expect(history.openReadOnlySession(root)).rejects.toThrow();
+		history.appendUserText("change");
+		await expect(pending).rejects.toThrow("Managed history unavailable");
+		expect(history.pendingEntries()).toMatchObject([{ parentId: "one" }]);
+		expect(prompt).not.toHaveBeenCalled();
+	});
+
+	it("sanitizes prompt failure and releases the session without replay", async () => {
+		const { workspace, root } = fixture();
+		const history = receive(workspace, "alpha");
+		const dispose = vi.spyOn(AgentSession.prototype, "dispose");
+		const prompt = vi.spyOn(AgentSession.prototype, "prompt").mockRejectedValueOnce(new Error("private text"));
+		await expect(history.runOfflineTurn(root)).rejects.toThrow(/^Managed history unavailable\. Refresh sessions\.$/);
+		await expect(history.runOfflineTurn(root)).rejects.toThrow();
+		expect(prompt).toHaveBeenCalledTimes(1);
+		expect(dispose).toHaveBeenCalledTimes(1);
+		expect(history.pendingEntries()).toEqual([]);
+		expect(await history.inspectSession(root)).toEqual(history.context().messages);
+	});
+
+	it("discards a completed reply if cancelled before delivery", async () => {
+		const { workspace, root } = fixture();
+		const controller = new AbortController();
+		const history = receive(workspace, "alpha", controller.signal);
+		const dispose = vi.spyOn(AgentSession.prototype, "dispose");
+		const prompt = AgentSession.prototype.prompt;
+		vi.spyOn(AgentSession.prototype, "prompt").mockImplementationOnce(async function (this: AgentSession, text) {
+			await prompt.call(this, text);
+			controller.abort();
+		});
+		await expect(history.runOfflineTurn(root)).rejects.toThrow("Managed history unavailable");
+		expect(controller.signal.aborted).toBe(true);
+		expect(dispose).toHaveBeenCalledTimes(1);
+		expect(history.pendingEntries()).toEqual([]);
 	});
 });

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { isAbsolute, join } from "node:path";
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
 import { type TProperties, Type } from "typebox";
 import { Compile } from "typebox/compile";
 import { ModelThinkingLevelSchema } from "../../packages/ai/src/providers/model-schema.ts";
@@ -184,7 +185,7 @@ function restore(snapshot: Snapshot, payload: Uint8Array): SessionManager {
 
 /**
  * One receiver per trusted launch. A failed attempt requires fresh selection.
- * No CLI flag, path-based open, extension dispatch or provider activity.
+ * No CLI flag, path-based open, extension dispatch or external model calls.
  */
 export function createManagedHistoryReceiver(selection: Selection) {
 	const expected = { ...selection };
@@ -211,7 +212,8 @@ export function createManagedHistoryReceiver(selection: Selection) {
 			const originalCount = manager.getEntryCount();
 			let busy = false;
 			let closeActive: (() => void) | undefined;
-			async function openReadOnlySession(applicationRoot: string) {
+			let attemptedTurn = false;
+			async function openSession(applicationRoot: string, faux?: ReturnType<typeof fauxProvider>) {
 				if (busy) reject();
 				busy = true;
 				try {
@@ -247,9 +249,15 @@ export function createManagedHistoryReceiver(selection: Selection) {
 						modelRuntimeSignal: signal,
 					});
 					signal?.throwIfAborted();
+					if (faux) {
+						services.modelRuntime.registerNativeProvider(faux.provider);
+						await services.modelRuntime.refresh({ allowNetwork: false });
+						signal?.throwIfAborted();
+					}
 					const { session } = await createAgentSessionFromServices({
 						services,
 						sessionManager: copy,
+						model: faux?.getModel(),
 						noTools: "all",
 					});
 					let closed = false;
@@ -278,32 +286,68 @@ export function createManagedHistoryReceiver(selection: Selection) {
 							reject();
 					}
 					checkCurrent();
-					// The private transport supports one correlated, read-only Pi command.
-					// No caller receives the session, services or a general command router.
-					return Object.freeze({
-						dispose,
-						dispatch(command: unknown): ReadResponse {
-							checkCurrent();
-							if (!readCommand.Check(command)) reject();
-							return {
-								id: command.id,
-								type: "response",
-								command: "get_messages",
-								success: true,
-								data: { messages: structuredClone(session.messages) },
-							};
-						},
-					});
+					return { session, dispose, checkCurrent };
 				} catch {
 					closeActive?.();
 					busy = false;
 					return reject();
 				}
 			}
+			async function openReadOnlySession(applicationRoot: string) {
+				const { session, dispose, checkCurrent } = await openSession(applicationRoot);
+				// The private transport supports one correlated, read-only Pi command.
+				// No caller receives the session, services or a general command router.
+				return Object.freeze({
+					dispose,
+					dispatch(command: unknown): ReadResponse {
+						checkCurrent();
+						if (!readCommand.Check(command)) reject();
+						return {
+							id: command.id,
+							type: "response",
+							command: "get_messages",
+							success: true,
+							data: { messages: structuredClone(session.messages) },
+						};
+					},
+				});
+			}
 			return Object.freeze({
 				receipt,
 				context: () => structuredClone(manager.buildSessionContext()),
 				openReadOnlySession,
+				// Fixed, single-use qualification only. No caller-controlled model,
+				// prompt, RPC write command or publication of the scratch branch.
+				async runOfflineTurn(applicationRoot: string) {
+					if (busy || attemptedTurn) reject();
+					attemptedTurn = true;
+					const faux = fauxProvider();
+					faux.setResponses([fauxAssistantMessage("Offline reply")]);
+					const { session, dispose, checkCurrent } = await openSession(applicationRoot, faux);
+					try {
+						checkCurrent();
+						if (session.model?.provider !== faux.provider.id) reject();
+						await session.prompt("Offline turn");
+						checkCurrent();
+						const messages = session.messages;
+						const reply = messages.at(-1);
+						if (
+							faux.state.callCount !== 1 ||
+							reply?.role !== "assistant" ||
+							reply.provider !== faux.provider.id ||
+							reply.stopReason !== "stop" ||
+							reply.content.length !== 1 ||
+							reply.content[0]?.type !== "text" ||
+							reply.content[0].text !== "Offline reply"
+						)
+							reject();
+						return structuredClone(messages);
+					} catch {
+						return reject();
+					} finally {
+						dispose();
+					}
+				},
 				async inspectSession(applicationRoot: string) {
 					const reader = await openReadOnlySession(applicationRoot);
 					try {

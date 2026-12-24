@@ -14,7 +14,7 @@ completed assistant turns, model changes, thinking level changes and
 session info. Unsupported optional fields, including assistant diagnostics
 and deferred handles, reject the snapshot. Tool definitions are historical
 metadata only. Tool calls and compaction require separate qualification.
-Treat historical metadata as data only. No provider or extension runs.
+Treat historical metadata as data only. Restoring history runs no provider or extension.
 
 The session manager stays in memory. Context and pending entries are
 copies. Appended user text is a proposal against the frozen receipt.
@@ -62,3 +62,20 @@ a finally block on EOF, error or shutdown. Aborting the receiver signal or
 appending a proposal revokes the reader. The host owns transport framing,
 deadlines and child termination. Revalidate the source and listing before
 using a response. A live reader cannot observe host-side changes by itself.
+
+## Offline writable turn
+
+In a keyless test process with synthetic data, call
+`await history.runOfflineTurn(applicationRoot)` with no reader open. This
+single-use probe sends a fixed prompt through a real managed AgentSession
+on a private in-memory copy. Each session uses its own faux provider with
+one fixed reply, even when history names another model. No caller can
+choose the prompt, model or provider. The RPC reader still accepts only
+`get_messages`.
+
+The probe returns a detached transcript after checking the reply and
+disposes the session on completion or failure. Abort or a concurrent
+proposal invalidates the result. A failed turn requires a fresh receiver
+to try another turn. Reopening a reader after success sees the original
+history. No entry is proposed, committed or acknowledged by this probe.
+Post-commit recovery and pane rebinding remain host qualification work.
